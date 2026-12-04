@@ -79,7 +79,7 @@ def create_app(settings=None, *, run_worker=True):
     async def authenticate(request,call_next):
         path=request.url.path
         if path=="/":return RedirectResponse("/app/")
-        if path not in ("/health","/pair") and not path.startswith(("/app","/oauth/","/phone/")):
+        if path not in ("/health","/pair") and not path.startswith(("/app","/oauth/","/phone/","/studio/")):
             header=request.headers.get("authorization","")
             identity=security.authorize(header[7:] if header.startswith("Bearer ") else "")
             if not identity:return JSONResponse({"detail":"请先与 Mac 配对"},status_code=401)
@@ -401,6 +401,18 @@ def create_app(settings=None, *, run_worker=True):
         try:target=studio.path(path)
         except ValueError:raise HTTPException(404,"视频不存在")
         return FileResponse(target,media_type="video/mp4",filename=target.name,content_disposition_type="inline")
+
+    @app.get("/api/studio/link")
+    async def studio_link(path:str,small:bool=False):
+        try:return {"url":await studio.link(path,small)}
+        except ValueError:raise HTTPException(404,"视频不存在")
+
+    # Opened by a player straight from a signed link (no pairing header), so it streams in ranges. Outside /api: the link is the key.
+    @app.get("/studio/file")
+    async def studio_stream(path:str,small:int,expires:int,sig:str):
+        try:target=studio.opened(path,bool(small),expires,sig)
+        except ValueError as error:raise HTTPException(403,str(error))
+        return FileResponse(target,media_type="video/mp4",content_disposition_type="inline")
 
     @app.get("/api/studio/thumbnail")
     async def studio_thumbnail(path:str,size:int=640):

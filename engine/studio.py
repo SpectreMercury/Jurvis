@@ -7,12 +7,16 @@ choices, hands the job to that queue, and serves the finished files behind its o
 Jurvis is reachable. The studio's own page at :8188/easy keeps working beside this; both see the same queue and the same videos.
 """
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import time
 from pathlib import Path
+from urllib.parse import urlencode
 
 import httpx
 from PIL import Image
@@ -39,6 +43,9 @@ FILES = {
 }
 STEPS = 8
 VIDEO_EXT = (".mp4", ".webm", ".mov")
+LINK_SECONDS = 6 * 3600     # a signed video link lasts this long
+SMALL_HEIGHT = 480          # the lighter copy for away from home
+SMALL_BITRATE = 1_500_000   # below this the original is light enough already
 GROUP = re.compile(r"^(batch|story)_(\d{4}_\d{6}_[0-9a-f]{4})$")
 
 
@@ -95,6 +102,10 @@ class Studio:
         self.home = Path(settings.studio_comfy).expanduser()
         self.base = f"http://127.0.0.1:{settings.studio_port}"
         self.starting = None
+        # Signs the links a player opens directly (a <video> element, AVPlayer): they cannot send the pairing token as a header.
+        # Made fresh at each start, so a restart of the engine ends every link handed out before it.
+        self.key = secrets.token_bytes(32)
+        self.shrinking = {}
 
     @property
     def output(self):
@@ -189,6 +200,60 @@ class Studio:
         if not target.is_relative_to(root) or target.suffix.lower() not in VIDEO_EXT or not target.is_file():
             raise ValueError("视频不存在")
         return target
+
+    def signature(self, path, small, expires):
+        return hmac.new(self.key, f"{path}|{int(small)}|{expires}".encode(), hashlib.sha256).hexdigest()
+
+    async def link(self, path, small=False):
+        """A link that plays the video straight from the Mac, read in ranges, so it starts at once instead of after a whole download.
+        `small` asks for the lighter copy, made once and kept; a video already light enough is given as it is."""
+        self.path(path)
+        if small:
+            await self.small(path)
+        expires = int(time.time()) + LINK_SECONDS
+        return "/studio/file?" + urlencode({"path": path, "small": int(small), "expires": expires, "sig": self.signature(path, small, expires)})
+
+    def opened(self, path, small, expires, sig):
+        """The file behind a signed link, or ValueError when the link is not one of ours or has run out."""
+        if expires < time.time() or not hmac.compare_digest(sig, self.signature(path, small, expires)):
+            raise ValueError("链接已失效，请重新打开")
+        source = self.path(path)
+        if small:
+            output = self.small_path(source)
+            if output.exists():
+                return output
+        return source
+
+    def small_path(self, source):
+        return self.settings.data / "cache" / "studio-small" / (hashlib.sha1(f"{source}|{source.stat().st_mtime}".encode()).hexdigest() + ".mp4")
+
+    async def small(self, path):
+        """A 480p copy at a modest bitrate: a phone away from home starts it quickly and plays it without stalling."""
+        source = self.path(path)
+        output = self.small_path(source)
+        if output.exists():
+            return output
+        probe = json.loads(await run_process([shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe", "-v", "error", "-show_entries",
+                                              "format=duration,bit_rate:stream=height,codec_type", "-of", "json", str(source)]))
+        height = max((s.get("height") or 0 for s in probe.get("streams", []) if s.get("codec_type") == "video"), default=0)
+        if height <= SMALL_HEIGHT and int(probe.get("format", {}).get("bit_rate") or 0) <= SMALL_BITRATE:
+            return source
+        if path not in self.shrinking:   # two devices asking at once wait for the same copy
+            self.shrinking[path] = asyncio.ensure_future(self.shrink(source, output))
+        try:
+            await asyncio.shield(self.shrinking[path])
+        finally:
+            if self.shrinking.get(path) and self.shrinking[path].done():
+                self.shrinking.pop(path, None)
+        return output
+
+    async def shrink(self, source, output):
+        output.parent.mkdir(parents=True, exist_ok=True)
+        partial = output.with_suffix(".part.mp4")
+        await run_process([shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+                           "-vf", f"scale=-2:'min({SMALL_HEIGHT},ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(partial)], timeout=1800)
+        partial.replace(output)
 
     def library(self, recent=None):
         """Everything the studio has made, newest first, as groups: a single clip, or a batch / story with its clips and,

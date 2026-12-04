@@ -81,3 +81,32 @@ def test_library_groups_files_and_serves_only_videos(client, studio_home):
 
 def test_stop_when_the_studio_is_not_running(client):
     assert client.post("/api/studio/stop").json() == {"ok": True, "cancelled": 0}
+
+
+def test_signed_links_stream_in_ranges_and_refuse_anything_else(client, studio_home):
+    video = studio_home / "output/video"
+    clip(video / "easy_00002_.mp4", seconds=2)
+    url = client.get("/api/studio/link", params={"path": "video/easy_00002_.mp4"}).json()["url"]
+    with TestClient(client.app) as stranger:   # no pairing token: the link alone opens it
+        part = stranger.get(url, headers={"Range": "bytes=0-99"})
+        assert part.status_code == 206 and len(part.content) == 100
+        assert stranger.get(url.replace("easy_00002_", "easy_00001_")).status_code == 403
+        assert stranger.get(url[:-4] + "0000").status_code == 403
+    assert client.get("/api/studio/link", params={"path": "../secret.txt"}).status_code == 404
+
+
+def test_a_heavy_video_gets_a_light_copy_and_a_light_one_is_given_as_it_is(client, studio_home):
+    video = studio_home / "output/video"
+    heavy = video / "easy_00003_.mp4"
+    heavy.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=24:duration=1", "-pix_fmt", "yuv420p",
+                    "-b:v", "8M", str(heavy)], check=True)
+    clip(video / "easy_00004_.mp4")
+    with TestClient(client.app) as stranger:
+        small = stranger.get(client.get("/api/studio/link", params={"path": "video/easy_00003_.mp4", "small": True}).json()["url"])
+        assert small.status_code == 200 and len(small.content) < heavy.stat().st_size
+        light = stranger.get(client.get("/api/studio/link", params={"path": "video/easy_00004_.mp4", "small": True}).json()["url"])
+        assert light.content == (video / "easy_00004_.mp4").read_bytes()
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=height", "-of", "csv=p=0", "-"],
+                           input=small.content, capture_output=True).stdout.strip()
+    assert probe == b"480"

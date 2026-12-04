@@ -375,12 +375,16 @@ struct StudioDetail: View {
     }
 }
 
-/// Fetches the video from the Mac once, then plays it from this device; the share button saves it to Photos or Files.
+/// Plays the video while it arrives, read from the Mac in ranges, so it starts at once. Away from home a lighter copy
+/// plays first and 原画 switches to the original. Saving fetches the original file whole, only when asked.
 struct StudioPlayer: View {
     @EnvironmentObject var store: AppStore
     var path: String
     @State private var player: AVPlayer?
+    @State private var loader: StudioStream?
+    @State private var small = false
     @State private var file: URL?
+    @State private var saving = false
     @State private var failure: String?
 
     var body: some View {
@@ -391,21 +395,107 @@ struct StudioPlayer: View {
                 } else if let failure {
                     Text("视频读取失败：" + failure).font(.jSmall).foregroundStyle(Color.danger).padding(16)
                 } else {
-                    HStack(spacing: 8) { BusyRing(); Text("正在载入视频…").font(.jSmall).foregroundStyle(Color.inkSoft) }
+                    HStack(spacing: 8) { BusyRing(); Text(small ? "正在准备适合在外面看的版本…" : "正在载入视频…").font(.jSmall).foregroundStyle(Color.inkSoft) }
                 }
             }
             .frame(maxWidth: .infinity).aspectRatio(16 / 9, contentMode: .fit)
             .background(Color.stage, in: RoundedRectangle(cornerRadius: Metrics.smallRadius, style: .continuous))
             .clipShape(RoundedRectangle(cornerRadius: Metrics.smallRadius, style: .continuous))
-            if let file { ShareLink(item: file) { ButtonFace(title: "保存或分享", icon: "square.and.arrow.up") }.buttonStyle(.jurvis(.secondary, .small)) }
+            HStack(spacing: 8) {
+                if small && player != nil {
+                    Text("在外面先看压缩版").font(.jSmall).foregroundStyle(Color.inkFaint)
+                    Spacer(minLength: 0)
+                    Button("看原画") { Task { await start(small: false) } }.buttonStyle(.jurvis(.secondary, .small))
+                }
+                if let file {
+                    ShareLink(item: file) { ButtonFace(title: "保存或分享", icon: "square.and.arrow.up") }.buttonStyle(.jurvis(.secondary, .small))
+                } else {
+                    Button { Task { await save() } } label: { ButtonFace(title: saving ? "正在下载原片" : "下载原片", icon: "arrow.down.circle", busy: saving) }
+                        .buttonStyle(.jurvis(.secondary, .small)).disabled(saving)
+                }
+            }
         }
-        .task(id: path) {
-            do {
-                let url = try await StudioFiles.shared.video(path, api: store.requireAPI())
-                file = url; player = AVPlayer(url: url)
-            } catch { failure = error.localizedDescription }
-        }
+        .task(id: path) { await start(small: store.api?.awayFromHome ?? false) }
         .onDisappear { player?.pause() }
+    }
+
+    func start(small: Bool) async {
+        player?.pause(); player = nil; failure = nil; self.small = small
+        do {
+            let api = try store.requireAPI()
+            let link: StudioLink = try await api.request("/api/studio/link?small=\(small)&path=" + StudioFiles.query(path))
+            let stream = StudioStream(api: api, path: link.url)
+            let asset = AVURLAsset(url: URL(string: "jurvis-stream://video.mp4")!)
+            asset.resourceLoader.setDelegate(stream, queue: .global(qos: .userInitiated))
+            loader = stream   // the asset holds its delegate weakly
+            let next = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+            player = next
+            next.play()
+        } catch { failure = error.localizedDescription }
+    }
+
+    func save() async {
+        saving = true; defer { saving = false }
+        do { file = try await StudioFiles.shared.video(path, api: store.requireAPI()) } catch { store.report(error) }
+    }
+}
+
+/// Answers AVPlayer's range requests through the app's own connection to the Mac, which pins the Mac's certificate;
+/// AVPlayer on its own would refuse the Mac's self-signed one on the home network.
+final class StudioStream: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    static let chunk: Int64 = 2 << 20
+    let api: API
+    let path: String
+    init(api: API, path: String) { self.api = api; self.path = path }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
+        Task { await self.answer(request) }
+        return true
+    }
+
+    func answer(_ request: AVAssetResourceLoadingRequest) async {
+        let start = request.dataRequest.map { $0.currentOffset != 0 ? $0.currentOffset : $0.requestedOffset } ?? 0
+        // Answer at most a couple of megabytes at a time; the player asks again for the rest.
+        var length = Self.chunk
+        if let data = request.dataRequest, !data.requestsAllDataToEndOfResource { length = min(Int64(data.requestedLength), Self.chunk) }
+        if request.contentInformationRequest != nil && request.dataRequest == nil { length = 2 }
+        do {
+            let (data, response) = try await api.range(path, from: start, length: length)
+            if let info = request.contentInformationRequest {
+                info.contentType = "public.mpeg-4"
+                info.isByteRangeAccessSupported = true
+                if let range = response.value(forHTTPHeaderField: "Content-Range"), let total = range.split(separator: "/").last.flatMap({ Int64($0) }) {
+                    info.contentLength = total
+                }
+            }
+            request.dataRequest?.respond(with: data)
+            request.finishLoading()
+        } catch {
+            request.finishLoading(with: error)
+        }
+    }
+}
+
+struct StudioLink: Decodable { var url: String }
+
+extension API {
+    /// True when the Mac is reached any way but the home network: Tailscale, or a public address (a Funnel).
+    var awayFromHome: Bool {
+        guard let host = URL(string: base)?.host else { return false }
+        if host == "localhost" || host.hasSuffix(".local") { return false }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return true }
+        return !(parts[0] == 10 || parts[0] == 127 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1])))
+    }
+
+    /// Part of a file the Mac serves in ranges (a signed studio link).
+    func range(_ path: String, from start: Int64, length: Int64) async throws -> (Data, HTTPURLResponse) {
+        guard let url = URL(string: base + path) else { throw APIError.message("连接地址无效") }
+        var req = URLRequest(url: url)
+        req.setValue("bytes=\(start)-\(start + length - 1)", forHTTPHeaderField: "Range")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 206 || http.statusCode == 200 else { try check(response, data); throw APIError.message("视频读取失败") }
+        return (data, http)
     }
 }
 

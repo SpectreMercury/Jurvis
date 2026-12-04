@@ -1,6 +1,6 @@
 // 视频: the video studio (engine/studio.py). Write one prompt, paste many, or tell a story; the jobs queue on the Mac and
 // keep going with this page closed. Below: what is being made now, and everything made so far.
-import { store, h, fill, get, post, api, run, notify, sheet, shortTime, ApiError } from './core.js';
+import { store, h, fill, get, post, run, notify, sheet, shortTime, ApiError } from './core.js';
 import * as ui from './ui.js';
 import { icon } from './icons.js';
 
@@ -311,20 +311,30 @@ function renderLibrary() {
 }
 
 // ---- watching ----
-async function videoURL(path) {
-  const blob = await api('GET', '/api/studio/file?path=' + encodeURIComponent(path), undefined, { blob: true });
-  return URL.createObjectURL(blob);
+// Away from home (any address but the home network) a lighter copy plays first; 原画 switches to the original.
+const AWAY = !/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname) && !location.hostname.endsWith('.local');
+
+/** A signed link the <video> element opens itself, so it streams in ranges and starts at once. */
+async function videoLink(path, small) {
+  const result = await get('/api/studio/link?small=' + (small ? 'true' : 'false') + '&path=' + encodeURIComponent(path));
+  return location.origin + result.url;
 }
 
 function player(item, name) {
-  const box = h('div', { class: 'studio-player' }, h('p', { class: 'muted small' }, '正在载入视频…'));
-  let url = null;
-  videoURL(item.path).then((u) => {
-    url = u;
-    fill(box, h('video', { class: 'lightbox', src: u, controls: true, playsInline: true }),
-      h('div', { class: 'row end' }, h('a', { class: 'btn small', href: u, download: name || item.path.split('/').pop() }, '保存到这台设备')));
-  }).catch((err) => fill(box, h('p', { class: 'error-text' }, '视频读取失败：' + err.message)));
-  box.release = () => { if (url) URL.revokeObjectURL(url); };
+  const box = h('div', { class: 'studio-player' });
+  const show = async (small) => {
+    fill(box, h('p', { class: 'muted small' }, small ? '正在准备适合在外面看的版本…' : '正在载入视频…'));
+    try {
+      const [url, original] = await Promise.all([videoLink(item.path, small), small ? videoLink(item.path, false) : null]);
+      const full = h('button', { type: 'button', class: 'btn small' }, '看原画');
+      full.addEventListener('click', () => show(false));
+      fill(box, h('video', { class: 'lightbox', src: url, controls: true, playsInline: true, preload: 'metadata' }),
+        h('div', { class: 'row end' }, small ? h('span', { class: 'muted small grow' }, '在外面先看压缩版') : null, small ? full : null,
+          h('a', { class: 'btn small', href: original || url, download: name || item.path.split('/').pop() }, '保存到这台设备')));
+    } catch (err) { fill(box, h('p', { class: 'error-text' }, '视频读取失败：' + err.message)); }
+  };
+  show(AWAY);
+  box.release = () => { for (const v of box.querySelectorAll('video')) { v.pause(); v.removeAttribute('src'); v.load(); } };
   return box;
 }
 
