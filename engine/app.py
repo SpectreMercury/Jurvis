@@ -17,12 +17,13 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from . import __version__,drama
 from .config import Settings
 from .runtime import Runtime
-from .schemas import ChatCreate,StreamCreate,CommandDecision,SessionCreate,SessionUpdate,ImageRequest,VideoRequest,ProjectCreate,ProjectProduce,ProjectUpdate,MemoryCreate,PairRequest,SettingsUpdate,SpeakRequest,ProviderUpdate,SkillSave,McpServerSave,ConnectorSave,HomeControl,AvatarDraft,AvatarChoose,AvatarName
+from .schemas import ChatCreate,StreamCreate,CommandDecision,SessionCreate,SessionUpdate,ImageRequest,VideoRequest,StudioRequest,ProjectCreate,ProjectProduce,ProjectUpdate,MemoryCreate,PairRequest,SettingsUpdate,SpeakRequest,ProviderUpdate,SkillSave,McpServerSave,ConnectorSave,HomeControl,AvatarDraft,AvatarChoose,AvatarName
 from .llm import LOCAL,split
 from .speech import Speech,SpeechError,MAX_AUDIO_BYTES,IDLE_SECONDS
 from .phone import Phone
 from .security import Security,funnel_url,lan_addresses,reach_addresses
 from .store import Store,dumps,new_id
+from .studio import Studio
 from .worker import Worker
 from .coding import CodeConnect,CodeTask,CodeCommand
 
@@ -378,6 +379,36 @@ def create_app(settings=None, *, run_worker=True):
         asset,_=worker.media.asset(ident)
         if not asset['mime'].startswith('video/'):raise HTTPException(400,'请选择视频素材')
         return store.create_job('frames',{'asset_id':ident})
+
+    # 视频工坊 (engine/studio.py): the studio's queue, its videos and their first-frame pictures.
+    studio=Studio(settings)
+
+    @app.get("/api/studio")
+    async def studio_status():
+        state=await studio.status()
+        return {**state,"videos":studio.library([state["job"]] if state.get("job") else [])}
+
+    @app.post("/api/studio/jobs")
+    async def studio_start(body:StudioRequest):
+        return await studio.start(body)
+
+    @app.post("/api/studio/stop")
+    async def studio_stop():
+        return await studio.stop()
+
+    @app.get("/api/studio/file")
+    async def studio_file(path:str):
+        try:target=studio.path(path)
+        except ValueError:raise HTTPException(404,"视频不存在")
+        return FileResponse(target,media_type="video/mp4",filename=target.name,content_disposition_type="inline")
+
+    @app.get("/api/studio/thumbnail")
+    async def studio_thumbnail(path:str,size:int=640):
+        if size not in (320,640):raise HTTPException(422,"预览图尺寸只能是 320 或 640")
+        try:target=await studio.thumbnail(path,size)
+        except ValueError:raise HTTPException(404,"视频不存在")
+        except (OSError,RuntimeError,UnidentifiedImageError):raise HTTPException(422,"无法生成预览图")
+        return FileResponse(target,media_type="image/webp",content_disposition_type="inline")
 
     @app.get("/api/files")
     async def files():return worker.tools.execute("list_files",{})

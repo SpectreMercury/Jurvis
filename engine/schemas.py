@@ -63,6 +63,19 @@ class VideoRequest(BaseModel):
         return self
 
 
+class StudioRequest(BaseModel):
+    """A job for the video studio (engine/studio.py): one prompt, a pasted batch, or a story to break into shots."""
+    mode: Literal["single", "batch", "story"] = "single"
+    text: str = Field(min_length=1, max_length=200000)
+    style: str = Field(default="", max_length=600)
+    shape: Literal["wide", "tall", "square"] = "wide"
+    seconds: Literal[5, 8, 10, 15] = 5
+    quality: Literal["low", "mid", "high"] = "low"
+    adult: bool = False
+    join: bool = True          # a batch: also join the clips into one video, in order
+    count: Literal[0, 3, 5, 8] = 0   # a story: shots to make; 0 lets the storyboard decide
+
+
 class Character(BaseModel):
     id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=80)

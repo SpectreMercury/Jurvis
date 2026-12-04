@@ -187,7 +187,7 @@ struct WorkspaceFile: Codable, Identifiable { var name: String; var bytes: Int; 
 struct WorkspaceContent: Codable, Identifiable { var name: String; var content: String; var id: String { name } }
 
 enum Section: String, CaseIterable, Identifiable {
-    case assistant = "对话", drama = "短剧", library = "素材", tasks = "任务", home = "家居", goals = "目标", health = "健康", ledger = "账本", memory = "记忆", journal = "日志", files = "文件", settings = "设置"
+    case assistant = "对话", studio = "视频", drama = "短剧", library = "素材", tasks = "任务", home = "家居", goals = "目标", health = "健康", ledger = "账本", memory = "记忆", journal = "日志", files = "文件", settings = "设置"
     var id: String { rawValue }
     /// The name shown in navigation. The job queue is "后台任务": what runs without the user waiting on it.
     var title: String {
@@ -200,6 +200,7 @@ enum Section: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .assistant: return "square.and.pencil"
+        case .studio: return "video"
         case .drama: return "film.stack"
         case .library: return "photo.on.rectangle"
         case .tasks: return "list.bullet.rectangle"
@@ -217,7 +218,7 @@ enum Section: String, CaseIterable, Identifiable {
     var hub: Hub {
         switch self {
         case .assistant: return .tasks
-        case .library, .drama, .files: return .library
+        case .library, .studio, .drama, .files: return .library
         case .home: return .home
         case .goals, .health, .ledger: return .agenda
         case .settings, .memory, .journal, .tasks: return .settings
@@ -242,7 +243,7 @@ enum Hub: String, CaseIterable, Identifiable {
     var sections: [Section] {
         switch self {
         case .tasks: return [.assistant]
-        case .library: return [.library, .drama, .files]
+        case .library: return [.library, .studio, .drama, .files]
         case .home: return [.home]
         case .agenda: return [.goals, .health, .ledger]
         case .settings: return [.settings, .memory, .journal, .tasks]

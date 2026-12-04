@@ -2,6 +2,7 @@
 import { store, on, h, fill, api, setToken, signOut, loadState, refreshState, setBannerHost, notify, run, sleep, modelLabel, ApiError } from './core.js';
 import * as chat from './chat.js';
 import * as library from './library.js';
+import * as studio from './studio.js';
 import * as home from './home.js';
 import * as memory from './memory.js';
 import * as goals from './goals.js';
@@ -14,6 +15,7 @@ import { icon } from './icons.js';
 const TABS = [
   { id: 'chat', label: '对话', icon: 'list', module: chat },
   { id: 'library', label: '作品库', icon: 'folder', module: library },
+  { id: 'studio', label: '视频', icon: 'video', module: studio },
   { id: 'home', label: '家居', icon: 'home', module: home },
   { id: 'goals', label: '目标', icon: 'target', module: goals },
   { id: 'health', label: '健康', icon: 'heart', module: health },

@@ -126,6 +126,14 @@ final class API: NSObject, URLSessionDelegate, @unchecked Sendable {
         req.setValue("Bearer " + connection.token, forHTTPHeaderField: "Authorization")
         let (data,response) = try await session.data(for: req); try check(response,data); return data
     }
+    /// The bytes behind a GET, such as a video from the studio (StudioViews.swift).
+    func data(_ path: String, timeout: TimeInterval? = nil) async throws -> Data {
+        guard let url = URL(string: base + path) else { throw APIError.message("连接地址无效") }
+        var req = URLRequest(url: url)
+        if let timeout { req.timeoutInterval = timeout }
+        req.setValue("Bearer " + connection.token, forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: req); try check(response, data); return data
+    }
     /// A reply that is not JSON, such as audio. Speech can wait for a model to load, so the caller sets the patience.
     func bytes(_ path: String, body: Any, timeout: TimeInterval) async throws -> Data {
         guard let url = URL(string: base + path) else { throw APIError.message("连接地址无效") }

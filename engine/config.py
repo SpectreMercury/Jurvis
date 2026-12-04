@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     public_url: str = ""                      # an https address that reaches the engine from the internet; empty finds a Tailscale Funnel
     llm_port: int = 18778
     comfy_port: int = 18779
+    studio_comfy: str = "~/AI-Models/ComfyUI"  # the video studio's own ComfyUI (engine/studio.py); it owns its queue and models
+    studio_port: int = 8188
     max_upload_bytes: int = 32 * 1024 * 1024
     llm_timeout: float = 900
     media_timeout: float = 7200

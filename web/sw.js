@@ -1,7 +1,7 @@
 // Jurvis service worker: caches the app shell only, network-first so updates arrive; the cache is the offline fallback.
 // API calls (/api/, /pair, …) are never handled here.
 // It also shows what the engine pushes while no page is open (engine/push.py) and opens the conversation when a notification is tapped.
-const CACHE = 'jurvis-shell-v20';
+const CACHE = 'jurvis-shell-v21';
 const SHELL = [
   './',
   './index.html',
@@ -17,6 +17,7 @@ const SHELL = [
   './preview.js',
   './voice.js',
   './library.js',
+  './studio.js',
   './home.js',
   './memory.js',
   './goals.js',

@@ -131,6 +131,7 @@ struct HubView: View {
             }
             #endif
             switch section {
+            case .studio: StudioView()
             case .drama: DramaView()
             case .library: LibraryView()
             case .tasks: TasksView()
