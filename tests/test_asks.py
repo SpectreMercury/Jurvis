@@ -101,15 +101,15 @@ async def test_a_question_waits_until_it_is_answered_by_a_tap_or_in_the_users_ow
 async def test_a_short_reply_in_ones_own_words_answers_and_a_newer_question_takes_the_place_of_an_older_one(client, app):
     first = say(client, "想长期跟踪 L2 的进展")
     await answer(app, first, Completion(*BRIEF, "tool_calls"))
+    again = say(client, "等等，为什么不是每周？")  # a question of their own answers nothing: asking back is allowed
+    await answer(app, again, Completion("每周对 L2 来说变化不大。", ask("那按两周还是按月？", "两周一次", "每月一次"), "tool_calls"))
+    assert [w["question"] for w in waiting(client)] == ["那按两周还是按月？"]
+    assert app.state.store.one("SELECT status FROM questions WHERE question='你想我按什么节奏跟？'")["status"] == "passed"
     typed = say(client, "两周一次吧")
-    model = await answer(app, typed, Completion("好，两周一次。", ask("周几发你？", "周一早上", "周五傍晚"), "tool_calls"))
+    model = await answer(app, typed, Completion("好，两周一次。", [], "stop"))
     assert "my answer to a question" not in model.calls[0]["messages"][-1]["content"]  # it follows the question directly: no need to say so
-    rows = {r["question"]: r for r in app.state.store.all("SELECT question,status,answer FROM questions")}
-    assert rows["你想我按什么节奏跟？"]["answer"] == "两周一次吧" and rows["周几发你？"]["status"] == "pending"
-    again = say(client, "等等，为什么不是每周？")
-    await answer(app, again, Completion("你刚才说两周一次。", ask("要改成每周吗？", "改成每周", "保持两周"), "tool_calls"))
-    assert [w["question"] for w in waiting(client)] == ["要改成每周吗？"]
-    assert app.state.store.one("SELECT status FROM questions WHERE question='周几发你？'")["status"] == "passed"
+    assert "ask_user" not in {t["function"]["name"] for t in model.calls[0]["tools"]}  # they have just chosen: this reply does not hand out more options
+    assert app.state.store.one("SELECT answer FROM questions WHERE question='那按两周还是按月？'")["answer"] == "两周一次吧" and waiting(client) == []
 
 
 @pytest.mark.asyncio

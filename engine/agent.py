@@ -29,6 +29,7 @@ from .journal import PRIVATE as JOURNAL_PRIVATE
 
 MAX_STEPS = 24
 CONTINUES = 4                # times a reply cut off by the output limit is continued
+REFUSED_ASKS = 2             # ask_user calls refused in one reply before the model must answer in prose (one correction, no more)
 CUTS = 3                     # tool calls cut off by the output limit before the model must answer in prose
 LOCAL_TOKENS, CLOUD_TOKENS = 6000, 12000   # output limit of one model call
 ARGUMENT_CHARS = 600         # long tool arguments (written documents) replayed from earlier turns are shortened to this
@@ -177,6 +178,10 @@ DUPLICATE = ("This text is almost identical to what you already wrote to {other}
              "Do not send it again. Sections already written: {sections}. Write the NEXT section: new events, new scenes, new dialogue that move the piece forward.")
 FACTS = "\nFor your answer, measured by the system — documents written in this turn:\n{documents}\nSay plainly what is finished and what is not; do not claim parts that are not in these documents."
 HEADING = re.compile(r"^\s*(?:#{1,4}\s*.+|第\s*[0-9一二三四五六七八九十百]+\s*[集章幕场节回][^\n]{0,30})$", re.M)
+ANSWERED = """- I have just answered the question you asked me. Do not ask another one in this reply, with options or in prose: do the work with my answer, say in a clause what you assumed where something is still open, and give me the result.
+"""
+NO_ASK = ("Not shown: your last reply ended on a question and I have just answered it. Do not ask again in this reply. "
+          "Do the work now with what I have told you, say in a clause what you assumed, and give me the result.")
 HANDBACK = ("[Jurvis harness] I declined the command, so stop here and do not call tools. Reply to me briefly: "
             "what did not run, and what you need from me to continue.")
 ALWAYS_ASK = {"home_control", "phone_call", "mail_send"}  # never covered by "allow for this conversation"; a device still may be allowed for good, by kind
@@ -579,6 +584,8 @@ class Agent:
             system += CHECKLIST
         if "ask_user" in names:
             system += ASSIST
+        elif self.just_asked(p["session_id"]):
+            system += ANSWERED
         if getattr(self, "spoken", False):
             system += SPOKEN
         return [{"role": "system", "content": system + coding}, *messages]
@@ -656,8 +663,8 @@ class Agent:
             names |= {"finish_goal"} if coding else {"finish_goal", "update_plan"}
         elif self.cloud and not coding:
             names.add("update_plan")  # a checklist for larger work; small local models call it for everything, so it stays with cloud models
-        if not goal and not coding and not getattr(self, "spoken", False):
-            names.add("ask_user")  # a goal asks through finish_goal; a spoken reply has no buttons
+        if not goal and not coding and not getattr(self, "spoken", False) and not self.just_asked(session_id):
+            names.add("ask_user")  # a goal asks through finish_goal; a spoken reply has no buttons; a reply to an answer does the work instead of asking on
         if not goal and not coding and self.llm:
             names.add("start_task")  # a goal is already the long work, and a code project has its own loop
         if not goal and not coding and not getattr(self, "persona", None):
@@ -730,7 +737,7 @@ class Agent:
         limit, deadline = (GOAL_STEPS, time.monotonic() + GOAL_SECONDS) if goal else (MAX_STEPS, None)
         base = len(messages)  # what the turn began with: the conversation and the request. Everything after it is the record of this turn's work
         stepwise = goal and self.cloud and bool(self.tuning()["step_compaction"])
-        steps, done, repeats, nudges, failing, handback, cuts, empties = [], {}, 0, 0, 0, False, 0, 0
+        steps, done, repeats, nudges, failing, handback, cuts, empties, refused = [], {}, 0, 0, 0, False, 0, 0, 0
         unsaved = unlogged = False
         outputs, stretched, heat = set(), 0, None
         wanted = LENGTH.search(self.request)
@@ -781,7 +788,7 @@ class Agent:
         for index in range(limit + 1):
             # Out of budget, or stuck repeating itself: the model must answer now.
             # A declined command hands control back to the user; a goal also stops after a long run of failed steps.
-            final = (index == limit or handback or repeats >= (5 if goal else 2) or (goal and failing >= 6) or cuts >= CUTS
+            final = (index == limit or handback or repeats >= (5 if goal else 2) or (goal and failing >= 6) or cuts >= CUTS or refused >= REFUSED_ASKS
                      or bool(deadline and time.monotonic() > deadline))
             if (not background and not final and not goal and not plan and not self.spoken and "start_task" in allowed and any(s["calls"] for s in steps)
                     and (index >= PROMOTE_STEPS or time.monotonic() - began > PROMOTE_SECONDS)):
@@ -815,6 +822,7 @@ class Agent:
                 why = (None if handback else ("一直在重复同样的调用，被要求直接回答", "repeat_stop") if repeats >= (5 if goal else 2)
                        else ("连续多步都失败了，被叫停", "failing_stop") if goal and failing >= 6
                        else ("工具调用几次都超出输出上限，被要求直接回答", "cut_stop") if cuts >= CUTS
+                       else ("提问几次都没发成，被要求直接回答", "ask_stop") if refused >= REFUSED_ASKS
                        else ("用完了步数上限还没做完", "step_limit") if index == limit else ("超过了时间上限", "time_limit"))
                 if why:
                     note("harness", why[0], name=why[1], owner="" if why[1] == "time_limit" else "model")
@@ -1017,10 +1025,14 @@ class Agent:
                     elif call["name"] == "ask_user":
                         # said is False when this reply did work with tools but has not told the user anything yet
                         worked = any(c["status"] == "ok" and c["name"] != "ask_user" for s in steps for c in s["calls"])
-                        told = sum(len(s["text"].strip()) for s in steps if s is not step) + len(step["text"].strip())
-                        quiet = not worked and told <= len(str(arguments.get("question") or "") if isinstance(arguments, dict) else "") + 4
-                        outcome, ended = self.ask_user(arguments, goal, step, meta, said=False if worked and not any(s["text"] for s in steps) else None,
-                                                       again=quiet and self.only_asked(p))
+                        if not goal and call["name"] not in allowed:
+                            # The user has just chosen: this reply is for doing what they chose, not for another round of options.
+                            outcome = Outcome(False, {"error": NO_ASK if self.just_asked(p["session_id"]) else "ask_user is not available here. Ask in your reply text if you must."}, "先做再问")
+                        else:
+                            outcome, ended = self.ask_user(arguments, goal, step, meta, said=False if worked and not any(s["text"] for s in steps) else None)
+                        # ask_user is not held to the repeat check (a question may be asked again once the reply has said something),
+                        # so a question that keeps being refused is counted here instead of running to the step limit.
+                        refused += not outcome.ok
                     elif tool and tool.effect == "command":
                         outcome = await self.command(job, p, entry, arguments, save)
                         handback = handback or bool(outcome.result.get("declined"))
@@ -1278,17 +1290,17 @@ class Agent:
                               "note": "Scheduled. Each run posts its result in this conversation. Tell me when the first run is.",
                               "card": {"kind": "schedule", "title": made["title"], "subtitle": "定时任务 · " + made["when"]}}, f"{made['when']} · 首次 {made['next']}"[:80])
 
-    def only_asked(self, p):
-        """True when the reply before this one, in this stretch, was a question and nothing else."""
-        last = self.store.one("SELECT content,metadata FROM messages WHERE session_id=? AND role='assistant' AND status='complete' AND id!=? ORDER BY created_at DESC LIMIT 1",
-                              (p["session_id"], p["message_id"]))
-        ask = last and last["metadata"].get("ask")
-        return bool(ask) and len(last["content"].strip()) <= len(str(ask.get("question") or "")) + 4
+    def just_asked(self, session_id):
+        """True when the user's message answers the question the last reply ended on (they tapped an option, or the app took their words as the answer):
+        this reply does what they chose and does not ask again. A question of their own is not an answer."""
+        last = self.store.one("SELECT metadata FROM messages WHERE session_id=? AND role='assistant' AND status='complete' ORDER BY created_at DESC LIMIT 1", (session_id,))
+        ask = last and (last["metadata"] or {}).get("ask")
+        said = ask and self.store.one("SELECT content,metadata FROM messages WHERE session_id=? AND role='user' ORDER BY created_at DESC LIMIT 1", (session_id,))
+        return bool(said and ((said["metadata"] or {}).get("answer") or said["content"].strip() in (ask.get("options") or [])))
 
-    def ask_user(self, arguments, goal, step, meta, said=None, again=False):
+    def ask_user(self, arguments, goal, step, meta, said=None):
         """Returns (outcome, ended). The question closes the reply and its options are kept for the UI to show as buttons;
-        the turn ends here, so asking costs no further model call and the model cannot talk past its own question.
-        again: the last reply was only a question too, and this one has given nothing yet."""
+        the turn ends here, so asking costs no further model call and the model cannot talk past its own question."""
         if goal:
             return Outcome(False, {"error": "In goal mode ask me through finish_goal with status blocked."}, "目标模式下不可用"), None
         try:
@@ -1312,12 +1324,6 @@ class Agent:
             return Outcome(False, {"error": f"Not shown: I have answered this kind of question {habit[1]} times before, each time with “{habit[0]}”. "
                                             "Take that as my choice now, say in one clause that you went with it as before, and carry on with the work in this reply. "
                                             "Ask only if something here makes this time different."}, "按以往的选择"), None
-        if again and not getattr(self, "pressed", False):
-            # Two questions in a row with nothing in between is an interview, not help: one push to do the work first.
-            self.pressed = True
-            return Outcome(False, {"error": "Not shown: your last reply was only a question, and I answered it. Do not ask again with nothing to show for it. "
-                                            "Do the work now with what I have told you, say in a clause what you assumed, and give me the result in this reply. "
-                                            "You may call ask_user after that, if a real choice is left."}, "先做再问"), None
         if said is False and not getattr(self, "pressed", False):
             # It did things for the user and then only asks: one push to say what it did and what it knows before the question.
             self.pressed = True

@@ -216,13 +216,20 @@ async def test_a_second_question_in_a_row_with_nothing_given_is_sent_back_to_do_
     _, message = await run(app, model, "我想开始跑步，帮我做个计划")
     assert message["metadata"]["ask"]["question"] == "你目前的跑步基础是怎样的？"
     again = [call("ask_user", question="你每周能跑几次？", options="两次\n三次")]
-    after = [{**call("ask_user", question="要不要设个每周提醒？", options="要\n先不用"), "id": "call_after"}]
     model = ScriptedModel([Completion("", again, "tool_calls"),
-                           Completion("按每周三次给你排了八周：前两周跑一分钟走两分钟，之后每两周加一分钟。", after, "tool_calls")])
+                           Completion("按每周三次给你排了八周：前两周跑一分钟走两分钟，之后每两周加一分钟。", [], "stop")])
     _, message = await run(app, model, "偶尔跑过")
+    assert "ask_user" not in {t["function"]["name"] for t in model.calls[0]["tools"]} and "Do not ask another one" in model.calls[0]["messages"][0]["content"]
     calls = [c for s in message["metadata"]["steps"] for c in s["calls"]]
-    assert [c["status"] for c in calls] == ["error", "ok"] and "Do the work now" in calls[0]["output"]
-    assert message["content"].startswith("按每周三次给你排了八周") and message["metadata"]["ask"]["question"] == "要不要设个每周提醒？"
+    assert [c["status"] for c in calls] == ["error"] and "Do the work now" in calls[0]["output"]  # called anyway: not shown
+    assert message["content"].startswith("按每周三次给你排了八周") and "ask" not in message["metadata"]
+    # the user chose and still it only asks: after the second try the tools are withdrawn and it answers
+    _, message = await run(app, ScriptedModel([Completion("要设提醒吗？", [call("ask_user", question="要不要设个每周提醒？", options="要\n先不用")], "tool_calls")]), "谢谢，先这样")
+    assert message["metadata"]["ask"]["question"] == "要不要设个每周提醒？"  # a new message that answers nothing: asking is allowed again
+    insist = lambda n: Completion("", [{**call("ask_user", question=f"每周几提醒？{n}", options="周一\n周五"), "id": f"call_{n}"}], "tool_calls")
+    model = ScriptedModel([insist(1), insist(2), Completion("每周一早上提醒你。", [], "stop")])
+    _, message = await run(app, model, "要")
+    assert len(model.calls) == 3 and model.calls[2]["tools"] is None and "ask" not in message["metadata"] and message["content"] == "每周一早上提醒你。"
 
 
 @pytest.mark.asyncio
@@ -405,3 +412,14 @@ async def test_options_sent_as_a_json_list_are_read_and_a_silent_reply_is_told_t
     assert steps[1]["calls"][0]["status"] == "error" and "written anything" in steps[1]["calls"][0]["output"]
     assert message["metadata"]["ask"]["options"] == ["每周一次", "每月一次"]
     assert [s["text"] for s in steps if s["text"]] == ["记下了，存到 Goals 里了。", "多久看一次？"]
+
+
+@pytest.mark.asyncio
+async def test_a_question_that_keeps_being_refused_ends_in_a_plain_answer_instead_of_running_to_the_step_limit(app):
+    bad = lambda n: Completion("", [{**call("ask_user", question=f"要继续吗？{n}", options="好"), "id": f"call_{n}"}], "tool_calls")
+    model = ScriptedModel([bad(1), bad(2), Completion("那我直接继续：先把大纲列出来。", [], "stop")])
+    _, message = await run(app, model, "继续")
+    assert len(model.calls) == 3 and model.calls[2]["tools"] is None  # one correction, then tools are withdrawn
+    calls = [c for s in message["metadata"]["steps"] for c in s["calls"]]
+    assert [c["status"] for c in calls] == ["error"] * 2 and "ask" not in message["metadata"]
+    assert message["status"] == "complete" and message["content"] == "那我直接继续：先把大纲列出来。"
